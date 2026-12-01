@@ -29,8 +29,8 @@ RUN uv sync --locked --no-dev --no-cache
 RUN mkdir spack                                                        && \
   cd spack                                                             && \
   git init                                                             && \
-  git remote add origin https://github.com/spack/spack.git             && \
-  git fetch --depth 1 origin eb1c975907f4bd476e26da4b795a9d2ed3e53e97  && \
+  git remote add origin https://github.com/zackgalbreath/spack.git     && \
+  git fetch --depth 1 origin abcc921760af3bed71d405c256815e0c684eaa99  && \
   git checkout FETCH_HEAD
 
 COPY entrypoint.sh ./
