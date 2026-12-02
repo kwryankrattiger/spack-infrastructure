@@ -1,17 +1,15 @@
 #!/usr/bin/env spack-python
 """
-Regenerate the buildcache view index for each stack, listing the mirror only once.
+Regenerate the buildcache view index for each stack with
 
-`spack buildcache update-index --name <view> <mirror> <env>` lists every spec
-manifest in the mirror on each call. Running it once per stack meant one full
-listing of the mirror per stack, so this script lists once and reuses the result
-for every view.
+    spack buildcache update-index --append-newer-than <run started> \
+        --hashes-file <stack file> --name <stack> <mirror>
 
-CI appends to stack views while this runs, so each stack view is written as its
-stack's specs plus the entries of the view's current index that CI pushed after
-this run started and that the prune won't delete (see carry_over_view_entries),
-read just before the write. On S3 the write is conditional on the index being
-unchanged since that read, and is retried if CI wrote it in between.
+which writes the stack's specs plus the entries of the view's current index whose
+spec manifest CI pushed after this run started, and those entries' dependencies.
+spack writes the index conditionally on S3 and retries if CI wrote it in between.
+Every hash the rebuilt stack views list is then added to the keep list, so the
+prune can't delete a spec a view still lists.
 
 It also empties the view index of every view that should no longer reference
 specs in the mirror, so that pruning cannot leave it pointing at deleted
@@ -20,7 +18,7 @@ binaries (views that are already empty are left alone).
 Before writing anything, it stops if any index in the mirror is in a format newer
 than this spack writes (see check_index_formats).
 
-Views it updates or empties:
+Views it empties:
   - snapshot views (snapshots/...) that --snapshot-views does not list as
     unexpired; snapshots/develop-latest is kept only while every spec it lists
     survives the prune (see latest_snapshot_status)
@@ -33,17 +31,20 @@ This script is meant to be run using:
 
 import argparse
 import contextlib
-import hashlib
 import json
+import os
 import pathlib
+import shlex
+import subprocess
 import tempfile
 import time
-from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 import sentry_sdk
 
 import spack.binary_distribution as bindist
 import spack.config
+import spack.paths
 import spack.spec
 import spack.stage
 import spack.util.web as web_util
@@ -52,8 +53,6 @@ from spack.mirrors.utils import require_mirror_name
 from spack.util import tty
 
 LATEST_SNAPSHOT_VIEW = "snapshots/develop-latest"
-# How often to retry a stack view write that lost a race with CI
-WRITE_ATTEMPTS = 3
 
 
 class IndexFormatError(Exception):
@@ -88,37 +87,13 @@ def prune_cutoff(url: str) -> float:
     return stat[1] if stat is not None else time.time()
 
 
-def add_specs_from_mirror(db, manifests, read_fn, hashes: Set[str]) -> None:
-    """Add the specs in hashes that have a manifest in the mirror to db.
-
-    Like spack.binary_distribution._read_specs, but a failed read is skipped with a
-    warning, as spack's update-index does: the spec is then missing from its view.
-    """
-    for manifest in manifests:
-        if manifest_hash(manifest) not in hashes:
-            continue
-
-        cache_entry = None
-        try:
-            cache_entry = read_fn(manifest)
-            spec = spack.spec.Spec.from_dict(cache_entry.fetch_metadata())
-        except Exception as e:
-            tty.warn(f"Unable to fetch spec for manifest {manifest} due to: {e}")
-            continue
-        finally:
-            if cache_entry:
-                cache_entry.destroy()
-        db.add(spec)
-        db.mark(spec, "in_buildcache", True)
-
-
-def add_specs_from_db(db, source, hashes: Set[str]) -> None:
-    """Add the specs in hashes that source lists as in the build cache to db."""
-    for spec_hash in hashes:
-        record = source.query_local_by_spec_hash(spec_hash)
-        if record and record.in_buildcache:
-            db.add(record.spec)
-            db.mark(record.spec, "in_buildcache", True)
+def update_index(args: List[str], dry_run: bool) -> None:
+    """Run `spack buildcache update-index` with args, or print it on a dry run."""
+    command = [spack.paths.spack_script, "buildcache", "update-index", "-y", *args]
+    if dry_run:
+        tty.info(f"Would run: spack {shlex.join(command[1:])}")
+        return
+    subprocess.run(command, check=True)
 
 
 def view_metadata(url: str, view: str):
@@ -142,11 +117,6 @@ def read_view_index(db, url: str, view: str) -> Tuple[bool, Optional[str]]:
     return True, etag
 
 
-def push_view_index(db, url: str, view: str, if_match: Optional[str] = None) -> None:
-    """Write db as the view's index; with if_match, only if the manifest is unchanged."""
-    bindist._url_push_index(view_metadata(url, view), db, if_match=if_match)
-
-
 def listed_specs(db) -> Iterator[spack.spec.Spec]:
     """The specs a view index says are in the build cache.
 
@@ -156,32 +126,6 @@ def listed_specs(db) -> Iterator[spack.spec.Spec]:
         record = db.query_local_by_spec_hash(spec.dag_hash())
         if record and record.in_buildcache:
             yield spec
-
-
-def carry_over_view_entries(
-    db, url: str, view: str, carry_over: Callable[[spack.spec.Spec], bool]
-) -> Tuple[int, Optional[str]]:
-    """Add to db the entries of the view's current index that carry_over selects.
-
-    This keeps specs that CI appended to the view while this job ran, which the
-    stack's lockfiles don't include yet. Returns the number of entries carried over
-    and the ETag of the index that was read.
-    """
-    carried = 0
-    with temporary_database() as current:
-        found, etag = read_view_index(current, url, view)
-        if not found:
-            return 0, None
-        for spec in listed_specs(current):
-            existing = db.query_local_by_spec_hash(spec.dag_hash())
-            if existing and existing.in_buildcache:
-                continue
-            if not carry_over(spec):
-                continue
-            db.add(spec)
-            db.mark(spec, "in_buildcache", True)
-            carried += 1
-    return carried, etag
 
 
 def list_view_indices(url: str) -> Dict[str, float]:
@@ -200,17 +144,6 @@ def index_records(url: str, view: str) -> List[dict]:
     """The blob records of a view's index manifest, one per index format."""
     manifest = json.loads(web_util.read_text(buildcache_class().get_index_url(url, view)))
     return manifest["data"]
-
-
-def is_empty_index(url: str, view: str, empty_checksum: str) -> bool:
-    """Whether a view's index, in the format this spack writes, is empty.
-
-    Indices in other formats are ignored: writing an index never changes them (see
-    check_index_formats), so they can't be emptied by this script anyway.
-    """
-    written = buildcache_class().component_to_media_types(bindist.BuildcacheComponent.INDEX)[0]
-    checksums = [r["checksum"] for r in index_records(url, view) if r["mediaType"] == written]
-    return checksums == [empty_checksum]
 
 
 def check_index_formats(url: str, views: Dict[str, float]) -> None:
@@ -238,10 +171,17 @@ def check_index_formats(url: str, views: Dict[str, float]) -> None:
         )
 
 
-def empty_index_checksum() -> str:
-    """The checksum of the index blob _url_push_index writes for an empty database."""
+def view_specs(url: str, view: str) -> Optional[List[spack.spec.Spec]]:
+    """The specs a view lists, or None if the view has no index.
+
+    The index read is the newest format this spack knows, which check_index_formats
+    makes the format it writes.
+    """
     with temporary_database() as db:
-        return hashlib.sha256(pathlib.Path(db._index_path).read_bytes()).hexdigest()
+        found, _ = read_view_index(db, url, view)
+        if not found:
+            return None
+        return list(listed_specs(db))
 
 
 def latest_snapshot_status(
@@ -288,12 +228,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="report what each view index would contain without pushing anything",
+        help="print the update-index commands instead of running them",
     )
     parser.add_argument(
         "--keeplist",
         required=True,
-        help="keep list passed to prune.py (written by fetch_keeplists.py)",
+        help="keep list passed to prune.py (written by fetch_keeplists.py); the "
+        "hashes the stack views list are appended to it, and also written to "
+        "view_keeplist.txt next to it",
     )
     parser.add_argument(
         "--run-started",
@@ -326,7 +268,7 @@ if __name__ == "__main__":
     url = mirror.push_url
 
     tty.info(f"Listing spec manifests in {url}...")
-    manifest_to_mtime, read_fn = bindist.get_entries_from_cache(
+    manifest_to_mtime, _ = bindist.get_entries_from_cache(
         url, component_type=bindist.BuildcacheComponent.SPEC
     )
     manifests = list(manifest_to_mtime.keys())
@@ -352,82 +294,54 @@ if __name__ == "__main__":
         # Not in the listing: pushed since then, or already gone from the mirror
         return manifest_exists(spec)
 
-    def pushed_during_run_and_kept(spec: spack.spec.Spec) -> bool:
-        """Whether CI pushed spec after this run started, and the prune won't delete it.
-
-        Older entries are deliberately not carried over, even if the prune keeps them
-        (e.g. because a snapshot needs them): a stack view lists the stack's recent
-        specs, not everything that happens to survive.
-        """
-        spec_hash = spec.dag_hash()
-        if spec_hash in hash_to_mtime:
-            return hash_to_mtime[spec_hash] > args.run_started and survives_prune(spec)
-        # Not in the listing: pushed since then, or already gone from the mirror. Check
-        # the manifest even if the hash is in the keep list: lockfiles list specs that
-        # were never pushed, or have already been deleted. A manifest pushed since the
-        # listing is newer than the prune's cutoff, so it survives the prune.
-        return manifest_exists(spec)
-
     tty.info(f"Listing view indices in {url}...")
     views = list_view_indices(url)
     check_index_formats(url, views)
 
-    view_hashes: Dict[str, Set[str]] = {}
-    for stack_file in map(pathlib.Path, args.stack_files):
-        view = stack_file.name.removesuffix(".txt")
-        view_hashes[view] = set(stack_file.read_text().split())
-        if not view_hashes[view]:
-            tty.warn(f"No specs found for view {view}, creating an empty index")
+    stacks = {pathlib.Path(f).name.removesuffix(".txt"): f for f in args.stack_files}
+    for view, stack_file in stacks.items():
+        if not pathlib.Path(stack_file).read_text().split():
+            tty.warn(f"No specs found for view {view}; keeping only entries pushed during the run")
+        if not args.dry_run:
+            tty.info(f"Updating view index {view}...")
+        update_index(
+            [
+                "--append-newer-than",
+                str(args.run_started),
+                "--hashes-file",
+                stack_file,
+                "--name",
+                view,
+                args.mirror,
+            ],
+            args.dry_run,
+        )
 
+    # Stack views keep the dependencies of entries CI pushed during the run, however
+    # old, so keep everything they list
     if args.dry_run:
-        for view, hashes in view_hashes.items():
-            count = sum(1 for m in manifests if manifest_hash(m) in hashes)
-            with temporary_database() as db:
-                carried, _ = carry_over_view_entries(
-                    db,
-                    url,
-                    view,
-                    lambda spec: spec.dag_hash() not in hashes and pushed_during_run_and_kept(spec),
-                )
-            tty.info(
-                f"Would update view index {view} with {count} of {len(hashes)} specs, "
-                f"plus {carried} entries carried over from its current index"
-            )
+        tty.info("Would add the hashes the stack views list to the keep list")
     else:
-        # Stacks share many specs (compilers, common dependencies), so fetch each
-        # needed spec manifest once and build every view from that
-        needed = set().union(*view_hashes.values())
-        tty.info(f"Fetching {len(needed)} specs for {len(view_hashes)} view indices...")
-        with temporary_database() as fetched:
-            add_specs_from_mirror(fetched, manifests, read_fn, needed)
-            for view, hashes in view_hashes.items():
-                tty.info(f"Updating view index {view}...")
-                for attempt in range(1, WRITE_ATTEMPTS + 1):
-                    with temporary_database() as db:
-                        add_specs_from_db(db, fetched, hashes)
-                        # Read the current index right before the write, and write only if
-                        # CI hasn't changed it since
-                        carried, etag = carry_over_view_entries(
-                            db, url, view, pushed_during_run_and_kept
-                        )
-                        try:
-                            push_view_index(db, url, view, if_match=etag)
-                            break
-                        except Exception as e:
-                            if not web_util.is_precondition_error(e) or attempt == WRITE_ATTEMPTS:
-                                raise
-                    tty.info(f"View index {view} changed while updating it; retrying")
-                tty.info(f"Updating view index {view}... done! ({carried} entries carried over)")
+        listed = {s.dag_hash() for view in stacks for s in view_specs(url, view) or []}
+        added = sorted(listed - keep)
+        keeplist = pathlib.Path(args.keeplist)
+        with keeplist.open("a") as f:
+            f.writelines(h + "\n" for h in added)
+        # Also on their own, so the uploaded keep list shows where they came from
+        keeplist.with_name("view_keeplist.txt").write_text("".join(h + "\n" for h in added))
+        keep.update(added)
+        tty.info(
+            f"Added {len(added)} hashes the stack views list to the keep list "
+            f"({len(keep)} hashes in all)"
+        )
 
     # Empty the view indices that should no longer reference specs in the mirror
-    active = set(view_hashes)
     snapshots = json.loads(pathlib.Path(args.snapshot_views).read_text())
     unexpired = set(snapshots["unexpired"])
     retire_before = time.time() - args.retire_after_days * 24 * 60 * 60
-    empty_checksum = empty_index_checksum()
 
     for view, mtime in sorted(views.items()):
-        if not view or view in active or view in unexpired:
+        if not view or view in stacks or view in unexpired:
             continue
 
         if view == LATEST_SNAPSHOT_VIEW:
@@ -446,15 +360,19 @@ if __name__ == "__main__":
             )
             continue
 
-        if is_empty_index(url, view, empty_checksum):
+        specs = view_specs(url, view)
+        if specs is None:
+            tty.info(f"Leaving view index {view}: it was deleted during the run")
+            continue
+        if not specs:
             tty.debug(f"View index {view} is already empty ({reason})")
             continue
 
         if args.dry_run:
             tty.info(f"Would empty view index {view} ({reason})")
-            continue
-
-        tty.info(f"Emptying view index {view} ({reason})...")
-        with temporary_database() as db:
-            push_view_index(db, url, view)
-        tty.info(f"Emptying view index {view} ({reason})... done!")
+        else:
+            tty.info(f"Emptying view index {view} ({reason})...")
+        update_index(
+            ["--force", "--hashes-file", os.devnull, "--name", view, args.mirror],
+            args.dry_run,
+        )

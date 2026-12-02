@@ -54,8 +54,10 @@ run_started=$(date +%s)
 since_date=$(date --iso-8601 -d "${since_days} days ago")
 echo "Pruning binaries older than: ${since_date}"
 
-# Create keep list from GitLab pipelines
+# Create keep list from GitLab pipelines. update_views.py writes view_keeplist.txt
+# on live runs only, so clear any copy left by an earlier run.
 keeplist_file="keeplist.txt"
+rm -f view_keeplist.txt
 echo "Fetching keep hashes from GitLab pipelines..."
 python3 ${SCRIPT_DIR}/fetch_keeplists.py \
   --gitlab-url "${gitlab_url}" \
@@ -73,8 +75,8 @@ echo "Adding mirror ${mirror}... done!"
 
 # Regenerate each stack's view index before pruning, so that no view index still
 # references specs that are about to be deleted from the mirror. update_views.py
-# lists the mirror once and reuses that listing for every view. It also empties
-# the view indices of expired snapshots and of stacks no longer built in CI.
+# runs `spack buildcache update-index` for each stack, and empties the view
+# indices of expired snapshots and of stacks no longer built in CI.
 stack_files=()
 for stack_file in stacks/*.txt; do
   [[ -f "$stack_file" ]] || continue
@@ -96,8 +98,13 @@ echo "Updating view indices for ${#stack_files[@]} stacks... done!"
 echo ""
 
 echo "Start pruning process for buildcache"
-# Store keeplist in S3 for potential future debugging
-aws s3 cp ${keeplist_file} s3://spack-logs/pruning/${now}/${keeplist_file}
+echo "Keep list for the prune has $(wc -l < ${keeplist_file}) hashes"
+# Store keeplist in S3 for potential future debugging, with the hashes the stack
+# views added (not written on a dry run)
+aws s3 cp "${keeplist_file}" "s3://spack-logs/pruning/${now}/${keeplist_file}"
+if [[ -f view_keeplist.txt ]]; then
+  aws s3 cp view_keeplist.txt "s3://spack-logs/pruning/${now}/view_keeplist.txt"
+fi
 
 # Run pruning with keeplist (prune.py handles --dry-run itself)
 echo "Running buildcache prune for ${mirror}..."
