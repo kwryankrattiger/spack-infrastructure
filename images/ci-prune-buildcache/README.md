@@ -21,6 +21,7 @@ View indices are updated **before** the prune on purpose. Spack's pruning only d
 The keep list (`keeplist.txt`, one spec hash per line) is every hash that must survive the prune. `fetch_keeplists.py` builds it from the `spack.lock` artifacts of successful `generate` jobs in GitLab pipelines on `develop` for `spack/spack-packages`:
 
 * **Rolling window**: every pipeline updated in the last `PRUNE_SINCE_DAYS` days (14 by default).
+* **Views still in use**: after rebuilding the stack views, `update_views.py` appends every hash they list, and every hash listed by a view it leaves alone because it was updated recently. See [View indices](#view-indices).
 * **Snapshots**: every `refs/snapshots/develop-YYYY-MM-DD` ref on GitHub dated within the last 2 months. Each snapshot points at the commit of a successful develop pipeline (see `images/snapshot-release-tags`), which may have finished days before the snapshot was taken. So pipelines are looked up by commit SHA, not by date. Snapshots older than 2 months have expired, and their specs are pruned unless something else keeps them.
 
 The snapshot window must stay safely below GitLab's 90-day artifact expiry (`default_artifacts_expire_in` in `terraform/modules/spack_gitlab/application_settings.tf`), or the lockfiles it depends on will no longer exist.
@@ -29,7 +30,7 @@ The snapshot window must stay safely below GitLab's 90-day artifact expiry (`def
 
 * `stacks/<stack>.txt`: the spec hashes of each stack, one per line, from that stack's lockfiles in every rolling-window pipeline. These are the inputs for the stack view indices. Only the hashes are kept, so lockfiles written by different spack versions never need to be merged.
 * `snapshot_views.json`: the names of the unexpired snapshot views, used by `update_views.py`.
-* `keeplist.txt` is also copied to `s3://spack-logs/pruning/<date>/keeplist.txt` for later debugging.
+* `keeplist.txt` is also copied to `s3://spack-logs/pruning/<date>/keeplist.txt` for later debugging, along with `view_keeplist.txt`, the hashes `update_views.py` added from the views.
 
 A keep list was chosen over a purely date-based approach (prune everything older than N days) because the latter almost always removes dependencies of binaries that are still in use. Fixing that means walking up the dependency graph from every pruned spec, which becomes very aggressive and breaks running pipelines and user installs as binaries disappear underneath them.
 
@@ -41,7 +42,7 @@ A view index lists only a subset of the mirror's specs and lives at `v3/manifest
 * **Dated snapshot views** (`snapshots/develop-YYYY-MM-DD/`), each written once by the snapshot job.
 * **`snapshots/develop-latest/`**, meant to match the newest snapshot.
 
-`update_views.py` lists the mirror's spec manifests once and reuses that listing for every view; calling `spack buildcache update-index --name` once per stack would list the whole mirror every time. Stacks share many specs (compilers and common dependencies), so it also fetches each spec manifest that any stack view needs only once, and builds every stack view from those. It then handles each existing view:
+`update_views.py` rebuilds each stack view with one `spack buildcache update-index` call, using the stack's hash file from `fetch_keeplists.py`. It then handles each existing view:
 
 | View | Action |
 | --- | --- |
@@ -49,11 +50,20 @@ A view index lists only a subset of the mirror's specs and lives at `v3/manifest
 | Unexpired dated snapshot | Left alone. Its specs are in the keep list. |
 | Expired dated snapshot | Emptied. |
 | `snapshots/develop-latest` | Kept while every spec it lists survives the prune; otherwise emptied. |
-| Any other view (e.g. a stack removed from CI) | Emptied once it hasn't been updated for `PRUNE_SINCE_DAYS` days. A recently updated one is left alone and logged. |
+| Any other view (e.g. a stack removed from CI) | Emptied once it hasn't been updated for `PRUNE_SINCE_DAYS` days. A recently updated one is left alone and logged, and the hashes it lists are added to the keep list so the prune doesn't delete them. |
 
-CI keeps appending to stack views while the pruner runs, and specs from pipelines that started after the keep list was built aren't in the stack's hashes yet. So a stack view isn't simply overwritten. Just before writing it, `update_views.py` re-reads the view's current index and carries over the entries CI pushed after the run started (`--run-started`), as long as the prune won't delete them: their hash is in the keep list, or their spec manifest is newer than the prune's cutoff (see [Pruning](#pruning)). An entry that wasn't in the initial listing is carried over only if its manifest still exists. On S3 the write is conditional on the index being unchanged since that re-read; if CI wrote it in between, `update_views.py` reads it again and retries, up to 3 times. Older entries are not carried over, even when the prune keeps them (for example because a snapshot needs them), so a stack view lists the stack's recent specs rather than everything that survives.
+CI keeps appending to stack views while the pruner runs, and specs from pipelines that started after the keep list was built aren't in the stack's hashes yet. So a stack view isn't simply overwritten:
 
-Stale views are **emptied, not deleted**. A client then sees "no binaries" and builds from source, instead of finding a binary that is missing. An emptied view is also easy to recreate. A view that is already empty is left alone, so expired views aren't rewritten on every run and keep the modification time of when they were emptied.
+```bash
+spack buildcache update-index -y --append-newer-than "$run_started" \
+  --hashes-file "stacks/$stack.txt" --name "$stack" develop
+```
+
+This writes the stack's hashes plus the view's current entries whose spec manifest still exists and was pushed after the run started, along with those entries' dependencies that are still in the mirror, however old. Those dependencies may be older than the prune's cutoff (see [Pruning](#pruning)) and missing from the keep list, so `update_views.py` then appends every hash the rebuilt stack views list to `keeplist.txt` (and writes the ones it added to `view_keeplist.txt`). The prune can't delete a spec a stack view lists. On S3 spack writes the index conditionally, and if CI wrote it in between, spack reads it again and retries. Older entries are dropped, even when the prune keeps them (for example because a snapshot needs them), so a stack view lists the stack's recent specs rather than everything that survives.
+
+`--hashes-file` comes from [spack/spack#53424](https://github.com/spack/spack/pull/53424), and `--append-newer-than` from the `buildcache-append-newer-than` branch on [zackgalbreath/spack](https://github.com/zackgalbreath/spack), not yet a PR. Until both are merged, the `Dockerfile` pins a commit from a fork that merges them.
+
+Stale views are **emptied, not deleted**, with `update-index --force` and an empty hash file. A client then sees "no binaries" and builds from source, instead of finding a binary that is missing. An emptied view is also easy to recreate. A view that is already empty is left alone, so expired views aren't rewritten on every run and keep the modification time of when they were emptied.
 
 `develop-latest` isn't protected by name because its view can lag behind the `develop-latest` ref. For example, it was still identical to `develop-2026-10-19` well after newer snapshots were taken. Rather than work out which snapshot it describes, `update_views.py` checks the property that matters: that none of its specs are about to be pruned.
 
@@ -77,7 +87,9 @@ The main risk is over-pruning: deleting binaries that a pipeline, a snapshot, or
 * No stacks were found in the rolling window, meaning there were no successful generate jobs. Pruning with that keep list would delete nearly every non-snapshot binary.
 * An index in the mirror is in a format newer than the pinned spack writes (`IndexFormatError`). See [Index formats](#index-formats).
 
-All of these checks happen before any view index is written. A run they stop leaves the mirror and its view indices unchanged; the only cost is that the cache keeps growing until the cause is fixed. The Python errors are reported to Sentry (`python-scripts-sentry-config`). The empty-stacks check is a shell check in `entrypoint.sh`, so it shows up only as a failed Job.
+All of these checks happen before any view index is written. A run they stop leaves the mirror and its view indices unchanged; the only cost is that the cache keeps growing until the cause is fixed.
+
+If `spack buildcache update-index` fails for a view, `update_views.py` logs spack's error and still updates the other stack views, then fails with an error naming each failed view (`ViewUpdateError`). The prune doesn't run, because a view that wasn't updated may list specs it would delete. Once any view update has failed, no further view is emptied either: with no prune in that run, there's no reason to yet. The Python errors are reported to Sentry (`python-scripts-sentry-config`). The empty-stacks check is a shell check in `entrypoint.sh`, so it shows up only as a failed Job.
 
 The orphan pass has its own check in spack, described under [Pruning](#pruning): it runs after the views are written and after direct pruning, but stops before any orphan is deleted.
 
@@ -112,13 +124,24 @@ Set on the CronJob:
 
 With `PRUNE_DRY_RUN=true`, every step still runs and reads from GitLab, GitHub and S3, but nothing in the mirrors is changed:
 
-* `update_views.py` reports how many specs each stack view would hold and which views it would empty.
+* `update_views.py` prints the `update-index` command for each stack view and for each view it would empty. It doesn't add the views' hashes to the keep list, so a dry run's prune can report slightly more deletions than a real run would make, and it can report that it would empty `develop-latest` when a real run would keep it.
 * `prune.py` and `prune_pr_mirrors.py` report what they would delete.
 * The top-level index update is printed, not run.
 
 The keep list is still uploaded to `s3://spack-logs/pruning/`.
 
+## Testing
+
+`check_update_views.py` runs `update_views.py` end to end against a local `file://` mirror, with real spack commands. It covers stack views and their carry-over, the keep-list additions, dry runs, retiring views, `develop-latest`, a failed view and the index format check. It needs a spack with `update-index --hashes-file` and `--append-newer-than` (the commit pinned in the `Dockerfile`) as `spack` on `PATH`, and takes a few minutes, mostly to build zlib, xz and gnuconfig:
+
+```bash
+uv run python check_update_views.py
+```
+
+It works in a temporary directory and doesn't touch your spack configuration, cache or store; if the spack checkout's own configuration sets `install_tree` or `misc_cache`, it stops instead. It isn't run in CI.
+
 ## Known limitations
 
 * **CI can still undo the pruner's view update.** If CI reads a stack view just before the pruner rewrites it and writes just after, it puts back entries the pruner removed, which then point at pruned binaries until the next run. CI's write fails and is retried instead if CI's spack also writes view indices conditionally, as `spack buildcache update-index` does since [spack/spack#52698](https://github.com/spack/spack/pull/52698).
-* **The carry-over relies on the prune's cutoff.** If the top-level index is rebuilt between the view step and the prune (for example by protected-publish), the prune deletes slightly more than `update_views.py` expected. A carried-over entry can then point at a pruned spec until the next run.
+* **Entries CI appends after the views are rebuilt aren't protected.** Their own manifests are newer than the prune's cutoff, but their older dependencies are only kept if the keep list already has them. If the top-level index is rebuilt between the view step and the prune (for example by protected-publish), recent entries can be pruned too. Either way a view can point at a pruned spec until the next run.
+* **Each stack view lists the mirror again.** `update-index` lists every spec manifest on each call: about 133,000 on the develop mirror, which took under a minute from a laptop. `update_views.py` then downloads each rebuilt stack view again to add its hashes to the keep list; avoiding that would need `update-index` to report the hashes it wrote.
