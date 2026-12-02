@@ -130,6 +130,16 @@ With `PRUNE_DRY_RUN=true`, every step still runs and reads from GitLab, GitHub a
 
 The keep list is still uploaded to `s3://spack-logs/pruning/`.
 
+## Testing
+
+`check_update_views.py` runs `update_views.py` end to end against a local `file://` mirror, with real spack commands. It covers stack views and their carry-over, the keep-list additions, dry runs, retiring views, `develop-latest`, a failed view and the index format check. It needs a spack with `update-index --hashes-file` and `--append-newer-than` (the commit pinned in the `Dockerfile`) as `spack` on `PATH`, and takes a few minutes, mostly to build zlib, xz and gnuconfig:
+
+```bash
+uv run python check_update_views.py
+```
+
+It works in a temporary directory and doesn't touch your spack configuration, cache or store; if the spack checkout's own configuration sets `install_tree` or `misc_cache`, it stops instead. It isn't run in CI.
+
 ## Known limitations
 
 * **CI can still undo the pruner's view update.** If CI reads a stack view just before the pruner rewrites it and writes just after, it puts back entries the pruner removed, which then point at pruned binaries until the next run. CI's write fails and is retried instead if CI's spack also writes view indices conditionally, as `spack buildcache update-index` does since [spack/spack#52698](https://github.com/spack/spack/pull/52698).
