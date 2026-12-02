@@ -16,7 +16,9 @@ specs in the mirror, so that pruning cannot leave it pointing at deleted
 binaries (views that are already empty are left alone).
 
 Before writing anything, it stops if any index in the mirror is in a format newer
-than this spack writes (see check_index_formats).
+than this spack writes (see check_index_formats). If update-index fails for a view,
+the other stack views are still updated, no further view is emptied, and it then
+fails so that the prune doesn't run.
 
 Views it empties:
   - snapshot views (snapshots/...) that --snapshot-views does not list as
@@ -35,7 +37,9 @@ import json
 import os
 import pathlib
 import shlex
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
@@ -57,6 +61,10 @@ LATEST_SNAPSHOT_VIEW = "snapshots/develop-latest"
 
 class IndexFormatError(Exception):
     """An index in the mirror is in a format this spack can't write."""
+
+
+class ViewUpdateError(Exception):
+    """`spack buildcache update-index` failed for one or more views."""
 
 
 sentry_sdk.init(
@@ -88,12 +96,35 @@ def prune_cutoff(url: str) -> float:
 
 
 def update_index(args: List[str], dry_run: bool) -> None:
-    """Run `spack buildcache update-index` with args, or print it on a dry run."""
-    command = [spack.paths.spack_script, "buildcache", "update-index", "-y", *args]
+    """Run `spack buildcache update-index` with args, or print it on a dry run.
+
+    Raises ViewUpdateError, with spack's last error line, if it fails.
+    """
+    subcommand = ["buildcache", "update-index", "-y", *args]
+    printable = f"spack {shlex.join(subcommand)}"
     if dry_run:
-        tty.info(f"Would run: spack {shlex.join(command[1:])}")
+        tty.info(f"Would run: {printable}")
         return
-    subprocess.run(command, check=True)
+    command = [spack.paths.spack_script, *subcommand]
+    last_line = last_error = ""
+    with subprocess.Popen(command, stderr=subprocess.PIPE, text=True) as proc:
+        # Pass stderr through as it arrives, remembering the last error line
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            last_line = line.strip() or last_line
+            if line.startswith("==> Error"):
+                last_error = line.strip()
+    if proc.returncode < 0:
+        try:
+            killed_by = signal.Signals(-proc.returncode).name
+        except ValueError:  # e.g. Linux real-time signals have no name
+            killed_by = f"signal {-proc.returncode}"
+        raise ViewUpdateError(f"{printable} was killed by {killed_by}")
+    if proc.returncode != 0:
+        detail = last_error or last_line
+        raise ViewUpdateError(f"{printable} exited with {proc.returncode}: {detail}")
 
 
 def view_metadata(url: str, view: str):
@@ -298,13 +329,24 @@ if __name__ == "__main__":
     views = list_view_indices(url)
     check_index_formats(url, views)
 
+    # A failed view doesn't stop the others; the run fails at the end instead
+    failures: List[str] = []
+
+    def update_view(view: str, update_args: List[str]) -> None:
+        try:
+            update_index(update_args, args.dry_run)
+        except ViewUpdateError as e:
+            tty.error(f"Updating view index {view} failed; continuing with the other views: {e}")
+            failures.append(view)
+
     stacks = {pathlib.Path(f).name.removesuffix(".txt"): f for f in args.stack_files}
     for view, stack_file in stacks.items():
         if not pathlib.Path(stack_file).read_text().split():
             tty.warn(f"No specs found for view {view}; keeping only entries pushed during the run")
         if not args.dry_run:
             tty.info(f"Updating view index {view}...")
-        update_index(
+        update_view(
+            view,
             [
                 "--append-newer-than",
                 str(args.run_started),
@@ -314,7 +356,6 @@ if __name__ == "__main__":
                 view,
                 args.mirror,
             ],
-            args.dry_run,
         )
 
     # Stack views keep the dependencies of entries CI pushed during the run, however
@@ -322,7 +363,8 @@ if __name__ == "__main__":
     if args.dry_run:
         tty.info("Would add the hashes the stack views list to the keep list")
     else:
-        listed = {s.dag_hash() for view in stacks for s in view_specs(url, view) or []}
+        updated = [view for view in stacks if view not in failures]
+        listed = {s.dag_hash() for view in updated for s in view_specs(url, view) or []}
         added = sorted(listed - keep)
         keeplist = pathlib.Path(args.keeplist)
         with keeplist.open("a") as f:
@@ -368,11 +410,19 @@ if __name__ == "__main__":
             tty.debug(f"View index {view} is already empty ({reason})")
             continue
 
+        if failures:
+            # Nothing is pruned this run, so there's no reason to empty it yet
+            tty.info(f"Not emptying view index {view} ({reason}): an earlier view update failed")
+            continue
+
         if args.dry_run:
             tty.info(f"Would empty view index {view} ({reason})")
         else:
             tty.info(f"Emptying view index {view} ({reason})...")
-        update_index(
-            ["--force", "--hashes-file", os.devnull, "--name", view, args.mirror],
-            args.dry_run,
+        update_view(view, ["--force", "--hashes-file", os.devnull, "--name", view, args.mirror])
+
+    # Stop before the prune: a view that wasn't updated may list specs it would delete
+    if failures:
+        raise ViewUpdateError(
+            f"Could not update view indices: {', '.join(failures)}. Not pruning."
         )

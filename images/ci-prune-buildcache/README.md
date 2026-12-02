@@ -87,7 +87,9 @@ The main risk is over-pruning: deleting binaries that a pipeline, a snapshot, or
 * No stacks were found in the rolling window, meaning there were no successful generate jobs. Pruning with that keep list would delete nearly every non-snapshot binary.
 * An index in the mirror is in a format newer than the pinned spack writes (`IndexFormatError`). See [Index formats](#index-formats).
 
-All of these checks happen before any view index is written. A run they stop leaves the mirror and its view indices unchanged; the only cost is that the cache keeps growing until the cause is fixed. The Python errors are reported to Sentry (`python-scripts-sentry-config`). The empty-stacks check is a shell check in `entrypoint.sh`, so it shows up only as a failed Job.
+All of these checks happen before any view index is written. A run they stop leaves the mirror and its view indices unchanged; the only cost is that the cache keeps growing until the cause is fixed.
+
+If `spack buildcache update-index` fails for a view, `update_views.py` logs spack's error and still updates the other stack views, then fails with an error naming each failed view (`ViewUpdateError`). The prune doesn't run, because a view that wasn't updated may list specs it would delete. Once any view update has failed, no further view is emptied either: with no prune in that run, there's no reason to yet. The Python errors are reported to Sentry (`python-scripts-sentry-config`). The empty-stacks check is a shell check in `entrypoint.sh`, so it shows up only as a failed Job.
 
 The orphan pass has its own check in spack, described under [Pruning](#pruning): it runs after the views are written and after direct pruning, but stops before any orphan is deleted.
 
