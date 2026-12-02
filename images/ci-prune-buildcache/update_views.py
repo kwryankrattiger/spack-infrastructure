@@ -34,6 +34,7 @@ This script is meant to be run using:
 
 import argparse
 import contextlib
+import io
 import json
 import os
 import pathlib
@@ -132,21 +133,19 @@ def view_metadata(url: str, view: str):
     return bindist.MirrorMetadata(url, bindist.CURRENT_BUILD_CACHE_LAYOUT_VERSION, view)
 
 
-def read_view_index(db, url: str, view: str) -> Tuple[bool, Optional[str]]:
-    """Load the current index of a view into db.
+def read_view_index(db, url: str, view: str) -> bool:
+    """Load the current index of a view into db; False if the view has no index.
 
-    Returns whether the view has an index, and the ETag of its index manifest (None
-    if the mirror doesn't report one, e.g. file://), for a conditional write.
+    Reads the mirror directly rather than through spack's index cache, which this
+    process would otherwise leave with stale records for other spack processes.
     """
-    metadata = view_metadata(url, view)
-    try:
-        bindist.BINARY_INDEX._fetch_and_cache_index(metadata, force=True)
-    except bindist.BuildcacheIndexNotExists:
-        return False, None
-    with bindist.BINARY_INDEX.read_index(metadata) as f:
-        db._read_from_stream(f)
-    etag = bindist.BINARY_INDEX._local_index_cache[str(metadata)].get("etag")
-    return True, etag
+    # stat_url, unlike url_exists, raises on errors other than a missing index
+    if web_util.stat_url(buildcache_class().get_index_url(url, view)) is None:
+        return False
+    handler = bindist.DefaultIndexHandler(view_metadata(url, view), local_hash=None)
+    result = handler.conditional_fetch()
+    db._read_from_stream(io.StringIO(result.data))
+    return True
 
 
 def listed_specs(db) -> Iterator[spack.spec.Spec]:
@@ -210,8 +209,7 @@ def view_specs(url: str, view: str) -> Optional[List[spack.spec.Spec]]:
     makes the format it writes.
     """
     with temporary_database() as db:
-        found, _ = read_view_index(db, url, view)
-        if not found:
+        if not read_view_index(db, url, view):
             return None
         return list(listed_specs(db))
 
@@ -229,8 +227,7 @@ def latest_snapshot_status(
     Returns whether to keep the view, and why.
     """
     with temporary_database() as db:
-        found, _ = read_view_index(db, url, LATEST_SNAPSHOT_VIEW)
-        if not found:
+        if not read_view_index(db, url, LATEST_SNAPSHOT_VIEW):
             return True, "it has no index"
         stale: Optional[spack.spec.Spec] = next(
             (spec for spec in listed_specs(db) if not survives_prune(spec)), None
