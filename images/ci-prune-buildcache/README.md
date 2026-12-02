@@ -21,7 +21,7 @@ View indices are updated **before** the prune on purpose. Spack's pruning only d
 The keep list (`keeplist.txt`, one spec hash per line) is every hash that must survive the prune. `fetch_keeplists.py` builds it from the `spack.lock` artifacts of successful `generate` jobs in GitLab pipelines on `develop` for `spack/spack-packages`:
 
 * **Rolling window**: every pipeline updated in the last `PRUNE_SINCE_DAYS` days (14 by default).
-* **Stack views**: after rebuilding the stack views, `update_views.py` appends every hash they list. See [View indices](#view-indices).
+* **Views still in use**: after rebuilding the stack views, `update_views.py` appends every hash they list, and every hash listed by a view it leaves alone because it was updated recently. See [View indices](#view-indices).
 * **Snapshots**: every `refs/snapshots/develop-YYYY-MM-DD` ref on GitHub dated within the last 2 months. Each snapshot points at the commit of a successful develop pipeline (see `images/snapshot-release-tags`), which may have finished days before the snapshot was taken. So pipelines are looked up by commit SHA, not by date. Snapshots older than 2 months have expired, and their specs are pruned unless something else keeps them.
 
 The snapshot window must stay safely below GitLab's 90-day artifact expiry (`default_artifacts_expire_in` in `terraform/modules/spack_gitlab/application_settings.tf`), or the lockfiles it depends on will no longer exist.
@@ -50,7 +50,7 @@ A view index lists only a subset of the mirror's specs and lives at `v3/manifest
 | Unexpired dated snapshot | Left alone. Its specs are in the keep list. |
 | Expired dated snapshot | Emptied. |
 | `snapshots/develop-latest` | Kept while every spec it lists survives the prune; otherwise emptied. |
-| Any other view (e.g. a stack removed from CI) | Emptied once it hasn't been updated for `PRUNE_SINCE_DAYS` days. A recently updated one is left alone and logged. |
+| Any other view (e.g. a stack removed from CI) | Emptied once it hasn't been updated for `PRUNE_SINCE_DAYS` days. A recently updated one is left alone and logged, and the hashes it lists are added to the keep list so the prune doesn't delete them. |
 
 CI keeps appending to stack views while the pruner runs, and specs from pipelines that started after the keep list was built aren't in the stack's hashes yet. So a stack view isn't simply overwritten:
 

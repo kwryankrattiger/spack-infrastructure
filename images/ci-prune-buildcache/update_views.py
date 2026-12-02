@@ -9,7 +9,8 @@ which writes the stack's specs plus the entries of the view's current index whos
 spec manifest CI pushed after this run started, and those entries' dependencies.
 spack writes the index conditionally on S3 and retries if CI wrote it in between.
 Every hash the rebuilt stack views list is then added to the keep list, so the
-prune can't delete a spec a view still lists.
+prune can't delete a spec a view still lists. So is every hash listed by a view
+that is left alone because it was updated recently.
 
 It also empties the view index of every view that should no longer reference
 specs in the mirror, so that pruning cannot leave it pointing at deleted
@@ -265,8 +266,8 @@ if __name__ == "__main__":
         "--keeplist",
         required=True,
         help="keep list passed to prune.py (written by fetch_keeplists.py); the "
-        "hashes the stack views list are appended to it, and also written to "
-        "view_keeplist.txt next to it",
+        "hashes the stack views and recent views list are appended to it, and also "
+        "written to view_keeplist.txt next to it",
     )
     parser.add_argument(
         "--run-started",
@@ -358,13 +359,25 @@ if __name__ == "__main__":
             ],
         )
 
-    # Stack views keep the dependencies of entries CI pushed during the run, however
-    # old, so keep everything they list
+    # Views with no stack in this run, but updated recently, are left as they are
+    retire_before = time.time() - args.retire_after_days * 24 * 60 * 60
+    recent = [
+        view
+        for view, mtime in views.items()
+        if view and view not in stacks and not view.startswith("snapshots/")
+        and mtime >= retire_before
+    ]
+    # Read once: used for the keep list and to log them (None: deleted since listing)
+    recent_specs = {view: view_specs(url, view) for view in recent}
+
+    # Keep everything the views that stay in use list: stack views keep old
+    # dependencies of entries CI pushed during the run, and recent views aren't rebuilt
     if args.dry_run:
-        tty.info("Would add the hashes the stack views list to the keep list")
+        tty.info("Would add the hashes the stack views and recent views list to the keep list")
     else:
         updated = [view for view in stacks if view not in failures]
         listed = {s.dag_hash() for view in updated for s in view_specs(url, view) or []}
+        listed.update(s.dag_hash() for specs in recent_specs.values() for s in specs or [])
         added = sorted(listed - keep)
         keeplist = pathlib.Path(args.keeplist)
         with keeplist.open("a") as f:
@@ -373,14 +386,13 @@ if __name__ == "__main__":
         keeplist.with_name("view_keeplist.txt").write_text("".join(h + "\n" for h in added))
         keep.update(added)
         tty.info(
-            f"Added {len(added)} hashes the stack views list to the keep list "
-            f"({len(keep)} hashes in all)"
+            f"Added {len(added)} hashes the stack views and recent views list to the "
+            f"keep list ({len(keep)} hashes in all)"
         )
 
     # Empty the view indices that should no longer reference specs in the mirror
     snapshots = json.loads(pathlib.Path(args.snapshot_views).read_text())
     unexpired = set(snapshots["unexpired"])
-    retire_before = time.time() - args.retire_after_days * 24 * 60 * 60
 
     for view, mtime in sorted(views.items()):
         if not view or view in stacks or view in unexpired:
@@ -395,10 +407,14 @@ if __name__ == "__main__":
             reason = "expired snapshot"
         elif mtime < retire_before:
             reason = f"no stack in this run, not updated for {args.retire_after_days} days"
+        elif not recent_specs.get(view):
+            # Includes views this pruner emptied recently
+            tty.debug(f"View index {view} is empty or gone; no stack in this run")
+            continue
         else:
             tty.info(
-                f"Leaving view index {view}: no stack in this run, "
-                f"but updated in the last {args.retire_after_days} days"
+                f"Leaving view index {view}: no stack in this run, but updated in the "
+                f"last {args.retire_after_days} days (its specs are in the keep list)"
             )
             continue
 
